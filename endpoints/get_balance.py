@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from typing import List     
 from sqlalchemy import asc, desc, func, text
 from sqlalchemy.future import select
+from aiocache import cached
 
 from dbsession import async_session
 from endpoints import filter_fields, sql_db_only
@@ -227,40 +228,41 @@ async def get_balances_summary():
         }
 
 
-# Address type from the first two characters after "<prefix>:". Bech32 packs the version byte into them
-# (util/address.go in HTND): 0x00 Schnorr -> q[qpzr], 0x01 ECDSA -> q[y98x], 0x02 Schnorr pubkey hash -> q[gf2t],
-# 0x03 ECDSA pubkey hash -> q[vdw0], 0x04 ML-DSA-44 pubkey hash -> q[s3jn], 0x08 P2SH -> p[qpzr],
-# 0x09 multisig -> p[y98x], 0x0A multisig pubkey hash -> p[gf2t].
-# The colons are escaped (\:) so that text() does not read them as bind parameters.
-_ADDRESS_TYPE_SQL = text(r"""
-    select
-        case
-            when script_public_key_address like '%\:qq%' or script_public_key_address like '%\:qp%'
-              or script_public_key_address like '%\:qz%' or script_public_key_address like '%\:qr%' then 'schnorr'
-            when script_public_key_address like '%\:qy%' or script_public_key_address like '%\:q9%'
-              or script_public_key_address like '%\:q8%' or script_public_key_address like '%\:qx%' then 'ecdsa'
-            when script_public_key_address like '%\:qg%' or script_public_key_address like '%\:qf%'
-              or script_public_key_address like '%\:q2%' or script_public_key_address like '%\:qt%' then 'schnorr_hash'
-            when script_public_key_address like '%\:qv%' or script_public_key_address like '%\:qd%'
-              or script_public_key_address like '%\:qw%' or script_public_key_address like '%\:q0%' then 'ecdsa_hash'
-            when script_public_key_address like '%\:qs%' or script_public_key_address like '%\:q3%'
-              or script_public_key_address like '%\:qj%' or script_public_key_address like '%\:qn%' then 'mldsa44'
-            when script_public_key_address like '%\:pq%' or script_public_key_address like '%\:pp%'
-              or script_public_key_address like '%\:pz%' or script_public_key_address like '%\:pr%' then 'p2sh'
-            when script_public_key_address like '%\:py%' or script_public_key_address like '%\:p9%'
-              or script_public_key_address like '%\:p8%' or script_public_key_address like '%\:px%' then 'multisig'
-            when script_public_key_address like '%\:pg%' or script_public_key_address like '%\:pf%'
-              or script_public_key_address like '%\:p2%' or script_public_key_address like '%\:pt%' then 'multisig_hash'
-            else 'other'
-        end as address_type,
-        count(*),
-        coalesce(sum(balance), 0)
+# Address type from the first two characters after "<prefix>:". Bech32 packs the 8-bit version byte into them: the
+# first character holds its top 5 bits, the second its low 3 bits and 2 bits of the payload (util/address.go in HTND).
+# Version bytes: 0x00 Schnorr, 0x01 ECDSA, 0x02 Schnorr pubkey hash, 0x03 ECDSA pubkey hash, 0x04 ML-DSA-44 pubkey
+# hash, 0x08 P2SH, 0x09 multisig, 0x0A multisig pubkey hash.
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_VERSION_TYPES = {0x00: "schnorr", 0x01: "ecdsa", 0x02: "schnorr_hash", 0x03: "ecdsa_hash", 0x04: "mldsa44",
+                  0x08: "p2sh", 0x09: "multisig", 0x0A: "multisig_hash"}
+_LEAD_TYPES = {_BECH32_CHARSET[v >> 3] + _BECH32_CHARSET[((v & 7) << 2) | k]: t
+               for v, t in _VERSION_TYPES.items() for k in range(4)}
+_ADDRESS_LEAD_SQL = text("""
+    select substr(script_public_key_address, strpos(script_public_key_address, ':') + 1, 2) as lead,
+           count(*),
+           coalesce(sum(balance), 0)
     from balances
     where balance > 0
-    group by address_type
+    group by 1
 """)
 ADDRESS_TYPES = ("schnorr", "ecdsa", "schnorr_hash", "ecdsa_hash", "mldsa44", "p2sh", "multisig", "multisig_hash",
                  "other")
+
+
+@cached(ttl=60)  # every Addresses page visit asks; the numbers change slowly
+async def _address_types_summary():
+    async with async_session() as session:
+        rows = (await session.execute(_ADDRESS_LEAD_SQL)).all()
+    types = {t: {"addresses": 0, "sompi": 0} for t in ADDRESS_TYPES}
+    for lead, count, sompi in rows:
+        t = types[_LEAD_TYPES.get(lead, "other")]
+        t["addresses"] += int(count)
+        t["sompi"] += int(sompi)
+    return {
+        "total": {"addresses": sum(v["addresses"] for v in types.values()),
+                  "sompi": sum(v["sompi"] for v in types.values())},
+        "types": types,
+    }
 
 
 @app.get("/addresses/types/summary", tags=["Hoosat addresses"])
@@ -270,18 +272,9 @@ async def get_address_types_summary():
     Addresses with a non-zero balance, and the sompi they hold, per address type: schnorr, ecdsa, schnorr_hash,
     ecdsa_hash (pubkey-hash forms), mldsa44 (post-quantum ML-DSA-44), p2sh, multisig, multisig_hash and other.
     Shares are relative to "total", the sum over all types.
-    P2SH outputs are counted as p2sh even when the script inside uses ML-DSA.
+    P2SH outputs are counted as p2sh even when the script inside uses ML-DSA. Cached for 60 s per worker.
     """
-    async with async_session() as session:
-        rows = (await session.execute(_ADDRESS_TYPE_SQL)).all()
-    types = {t: {"addresses": 0, "sompi": 0} for t in ADDRESS_TYPES}
-    for address_type, count, sompi in rows:
-        types[address_type] = {"addresses": int(count), "sompi": int(sompi)}
-    return {
-        "total": {"addresses": sum(v["addresses"] for v in types.values()),
-                  "sompi": sum(v["sompi"] for v in types.values())},
-        "types": types,
-    }
+    return await _address_types_summary()
 
 
 @app.get("/addresses/balances/csv/yesterday", response_class=StreamingResponse, tags=["Hoosat addresses"])
